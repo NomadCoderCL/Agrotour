@@ -23,18 +23,15 @@ const MOCK_RESPONSES = [
 ];
 
 export const sendMessageToAI = async (message: string): Promise<string> => {
-    // Simulate network delay
-    await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 1000));
+    const response = await fetchWithAuth(`${API_URL}/api/ai/chat/`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    });
+    
+    if (!response.ok) {
+        throw new Error('Error al conectar con la IA de Agrotour.');
+    }
 
-    // TODO: Replace with real API call when backend is ready
-    // const response = await fetchWithAuth(`${API_URL}/api/ai/chat/`, {
-    //   method: 'POST',
-    //   body: JSON.stringify({ message }),
-    // });
-    // const data = await response.json();
-    // return data.response;
-
-    // Return random mock response
-    const randomResponse = MOCK_RESPONSES[Math.floor(Math.random() * MOCK_RESPONSES.length)];
-    return randomResponse;
+    const data = await response.json();
+    return data.response;
 };

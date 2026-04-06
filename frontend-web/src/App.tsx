@@ -21,11 +21,17 @@ import CheckoutPage from './pages/CheckoutPage';
 import NotFoundPage from './pages/NotFoundPage';
 
 // Panels
-// Panels
 import ClientePanel from './pages/ClientePanel';
 import PanelProductor from './pages/PanelProductor';
 import PanelAdministrador from './pages/PanelAdministrador';
 import PanelSuperAdmin from './pages/PanelSuperAdmin';
+
+// Subcomponents for Admin Routes
+import Analytics from '@/components/AdminPanelOptions/Analytics';
+import ManageUsers from '@/components/AdminPanelOptions/ManageUsers';
+import ManageOrders from '@/components/AdminPanelOptions/ManageOrders';
+import ManageDisputes from '@/components/AdminPanelOptions/ManageDisputes';
+import AdminSettings from '@/components/AdminPanelOptions/AdminSettings';
 
 // Subcomponents for Routes
 import AjustesCliente from "@/components/ClientePanelOptions/Ajustes";
@@ -75,9 +81,11 @@ const App: React.FC = () => {
             } />
 
             <Route path="/checkout" element={
-              <AppLayout>
-                <CheckoutPage />
-              </AppLayout>
+              <PrivateRoute allowedRoles={['cliente', 'productor', 'admin', 'superuser']}>
+                <AppLayout>
+                  <CheckoutPage />
+                </AppLayout>
+              </PrivateRoute>
             } />
 
             {/* --- AUTH (sin AppLayout para UI limpia) --- */}
@@ -118,11 +126,17 @@ const App: React.FC = () => {
             </Route>
 
             {/* --- PANEL ADMINISTRADOR --- */}
-            <Route path="/panel/admin/*" element={
+            <Route path="/panel/admin" element={
               <PrivateRoute allowedRoles={['admin', 'superuser']}>
                 <PanelAdministrador />
               </PrivateRoute>
-            } />
+            }>
+              <Route index element={<Analytics />} />
+              <Route path="users" element={<ManageUsers />} />
+              <Route path="orders" element={<ManageOrders />} />
+              <Route path="disputes" element={<ManageDisputes />} />
+              <Route path="settings" element={<AdminSettings />} />
+            </Route>
 
             {/* --- PANEL SUPER ADMIN (Sala de Máquinas) --- */}
             <Route path="/panel/superuser/*" element={
@@ -137,8 +151,9 @@ const App: React.FC = () => {
             {/* --- 404 --- */}
             <Route path="*" element={<NotFoundPage />} />
           </Routes>
+          {/* AIChat dentro del BrowserRouter para compartir contexto de routing */}
+          <AIChat />
         </BrowserRouter>
-        <AIChat />
       </AuthProvider>
     </DarkModeProvider>
   );

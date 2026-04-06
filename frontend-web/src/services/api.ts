@@ -378,6 +378,41 @@ class ApiClient {
     this.accessToken = token;
   }
 
+  // ==================
+  // GENERIC HTTP METHODS
+  // Use these for ad-hoc requests when no specific method exists
+  // ==================
+
+  async get<T = any>(url: string, params?: Record<string, any>): Promise<T> {
+    return this.retryWithBackoff(() =>
+      this.axiosInstance.get(url, { params }).then((r) => r.data)
+    );
+  }
+
+  async post<T = any>(url: string, data?: any): Promise<T> {
+    return this.retryWithBackoff(() =>
+      this.axiosInstance.post(url, data).then((r) => r.data)
+    );
+  }
+
+  async put<T = any>(url: string, data?: any): Promise<T> {
+    return this.retryWithBackoff(() =>
+      this.axiosInstance.put(url, data).then((r) => r.data)
+    );
+  }
+
+  async patch<T = any>(url: string, data?: any): Promise<T> {
+    return this.retryWithBackoff(() =>
+      this.axiosInstance.patch(url, data).then((r) => r.data)
+    );
+  }
+
+  async delete<T = any>(url: string): Promise<T> {
+    return this.retryWithBackoff(() =>
+      this.axiosInstance.delete(url).then((r) => r.data)
+    );
+  }
+
   // Getters útiles
   get token() { return this.accessToken; }
 }

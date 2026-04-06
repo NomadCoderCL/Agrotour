@@ -48,16 +48,17 @@ const LoginPage: React.FC = () => {
       if (from) {
         navigate(from, { replace: true });
       } else {
-        // Obtener rol del usuario desde el token o contexto
-        const storedToken = localStorage.getItem('access_token');
-        if (storedToken) {
-          try {
-            const payload = JSON.parse(atob(storedToken.split('.')[1]));
+        // Leer el rol desde auth_tokens (donde api.ts guarda los tokens)
+        try {
+          const stored = localStorage.getItem('auth_tokens');
+          if (stored) {
+            const tokens = JSON.parse(stored);
+            const payload = JSON.parse(atob(tokens.access.split('.')[1]));
             navigate(getRolRedirect(payload.rol || 'cliente'), { replace: true });
-          } catch {
-            navigate('/panel/cliente', { replace: true });
+          } else {
+            navigate('/', { replace: true });
           }
-        } else {
+        } catch {
           navigate('/', { replace: true });
         }
       }
@@ -66,9 +67,11 @@ const LoginPage: React.FC = () => {
       if (err.code === 'ERR_NETWORK') {
         setError('Error de conexión. Verifica tu internet o que el servidor esté activo.');
       } else if (err.response?.status === 401 || err.response?.status === 400) {
-        // dj-rest-auth suele devolver errores en non_field_errors
         const data = err.response.data;
-        if (data?.non_field_errors && Array.isArray(data.non_field_errors)) {
+        // View custom devuelve {error: '...'}, dj_rest_auth devuelve {non_field_errors: [...]}
+        if (data?.error) {
+          setError(data.error);
+        } else if (data?.non_field_errors && Array.isArray(data.non_field_errors)) {
           setError(data.non_field_errors[0]);
         } else {
           setError('Credenciales incorrectas. Verifica tu usuario y contraseña.');

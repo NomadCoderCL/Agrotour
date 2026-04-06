@@ -6,10 +6,11 @@ from django.conf import settings
 from django.views.decorators.csrf import csrf_exempt
 from django.db import transaction
 from django_ratelimit.decorators import ratelimit
-from .models import Venta, DetalleVenta, Producto
+from .models import Pedido, Venta, DetalleVenta, Producto
 from config.stripe import StripeManager
 from decimal import Decimal
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -18,33 +19,25 @@ logger = logging.getLogger(__name__)
 @ratelimit(key='user', rate='5/m', block=True)
 def create_payment_intent_view(request):
     """
-    Crea un PaymentIntent para una Venta existente.
-    Calcula la comisión (15%) y el neto para el productor (85%).
+    Crea un PaymentIntent para un Pedido (Order) completo.
     """
-    venta_id = request.data.get('venta_id')
-    if not venta_id:
-        return Response({'error': 'venta_id es requerido.'}, status=400)
+    pedido_id = request.data.get('pedido_id')
+    if not pedido_id:
+        return Response({'error': 'pedido_id es requerido.'}, status=400)
 
     try:
-        venta = Venta.objects.get(id=venta_id, cliente=request.user)
+        pedido = Pedido.objects.prefetch_related('ventas').get(id=pedido_id, cliente=request.user)
         
-        # Si ya fue pagada, no crear otro intent
-        if venta.estado_pago == 'pagado':
-            return Response({'error': 'Esta venta ya ha sido pagada.'}, status=400)
+        # Si ya fue pagado, no crear otro intent
+        if pedido.estado_pago == 'pagado':
+            return Response({'error': 'Este pedido ya ha sido pagado.'}, status=400)
 
-        # Si ya tiene un intent, podríamos reutilizarlo, pero para simplificar creamos uno nuevo
-        # o recuperamos el existente si es necesario.
-        
-        # Calcular Splits (85/15)
-        monto_total = venta.monto_total
-        comision = monto_total * Decimal('0.15')
-        neto_productor = monto_total - comision
+        monto_total = pedido.monto_total
 
         # Metadatos para Stripe
         metadata = {
-            'venta_id': venta.id,
+            'pedido_id': pedido.id,
             'cliente_id': request.user.id,
-            'productor_id': venta.productor.id,
         }
 
         # Crear Intent
@@ -56,19 +49,22 @@ def create_payment_intent_view(request):
         if not intent:
             return Response({'error': 'Error al comunicar con Stripe.'}, status=500)
 
-        # Actualizar Venta con datos de pago
-        venta.stripe_payment_intent_id = intent.id
-        venta.monto_comision = comision
-        venta.monto_neto_productor = neto_productor
-        venta.save()
+        # Actualizar Pedido con datos de pago
+        pedido.stripe_payment_intent_id = intent.id
+        pedido.save()
+
+        # Opcional: Propagar el ID de intento a las ventas hijas (sub-orders)
+        for venta in pedido.ventas.all():
+            venta.stripe_payment_intent_id = intent.id
+            venta.save()
 
         return Response({
             'client_secret': intent.client_secret,
             'publishable_key': os.getenv('STRIPE_PUBLISHABLE_KEY', 'pk_test_placeholder')
         }, status=200)
 
-    except Venta.DoesNotExist:
-        return Response({'error': 'Venta no encontrada.'}, status=404)
+    except Pedido.DoesNotExist:
+        return Response({'error': 'Pedido no encontrado.'}, status=404)
     except Exception as e:
         logger.error(f"Error en create_payment_intent_view: {str(e)}")
         return Response({'error': str(e)}, status=500)
@@ -90,28 +86,40 @@ def stripe_webhook_view(request):
     # Manejar el evento
     if event['type'] == 'payment_intent.succeeded':
         intent = event['data']['object']
-        stripe_id = intent['id']
-        
+        if not stripe_id:
+            return Response({'error': 'No PaymentIntent ID in event.'}, status=400)
+            
         logger.info(f"PaymentIntent exitoso recibido: {stripe_id}")
         
         try:
             with transaction.atomic():
-                venta = Venta.objects.select_for_update().get(stripe_payment_intent_id=stripe_id)
-                if venta.estado_pago != 'pagado':
-                    venta.estado_pago = 'pagado'
-                    venta.save()
+                pedido = Pedido.objects.select_for_update().filter(stripe_payment_intent_id=stripe_id).first()
+                if not pedido:
+                    logger.error(f"Pedido no encontrado para stripe_id: {stripe_id}")
+                    # Retornamos 200 para que Stripe no siga intentando si no existe el pedido en DB
+                    return Response({'status': 'pedido_not_found'}, status=200)
+
+                if pedido.estado_pago != 'pagado':
+                    pedido.estado_pago = 'pagado'
+                    pedido.save()
                     
-                    # Acciones post-pago:
-                    # 1. Generar boleta automáticamente?
-                    # 2. Notificar al productor/cliente vía Push
+                    # Actualizar las Ventas relacionadas (sub-orders)
                     from .tasks import notify_sale_confirmation
-                    notify_sale_confirmation.delay(venta.id)
+                    for venta in pedido.ventas.all():
+                        if venta.estado_pago != 'pagado':
+                            venta.estado_pago = 'pagado'
+                            venta.save()
+                            # Acciones post-pago:
+                            # 1. Notificar al productor/cliente vía Push
+                            notify_sale_confirmation.delay(venta.id)
                     
-                    logger.info(f"Venta {venta.id} marcada como PAGADA.")
+                    logger.info(f"Pedido {pedido.id} y sus Ventas marcadas como PAGADAS.")
+                else:
+                    logger.info(f"Pedido {pedido.id} ya estaba marcado como PAGADO. Ignorando.")
                     
-        except Venta.DoesNotExist:
-            logger.error(f"Venta no encontrada para stripe_id: {stripe_id}")
-            return Response({'error': 'Venta no encontrada.'}, status=404)
+        except Pedido.DoesNotExist:
+            logger.error(f"Pedido no encontrado para stripe_id: {stripe_id}")
+            return Response({'error': 'Pedido no encontrado.'}, status=404)
         except Exception as e:
             logger.error(f"Error procesando webhook: {str(e)}")
             return Response({'error': str(e)}, status=500)
@@ -120,6 +128,7 @@ def stripe_webhook_view(request):
         intent = event['data']['object']
         stripe_id = intent['id']
         logger.warning(f"Pago fallido: {stripe_id}")
+        Pedido.objects.filter(stripe_payment_intent_id=stripe_id).update(estado_pago='fallido')
         Venta.objects.filter(stripe_payment_intent_id=stripe_id).update(estado_pago='fallido')
 
     return Response({'status': 'success'}, status=200)

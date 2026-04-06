@@ -1,4 +1,12 @@
 {
+  "name": "agrotour-monorepo",
+  "private": true,
+  "workspaces": [
+    "frontend-web",
+    "agrotour-desktop",
+    "agrotour-mobile",
+    "shared"
+  ],
   "dependencies": {
     "clsx": "^2.1.1",
     "ol": "^10.5.0",

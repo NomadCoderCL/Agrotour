@@ -42,6 +42,7 @@ from .views import (
     logout_mobile,
 )
 from .views_landing import landing_page, privacy_policy, terms_service
+from .views_ai import ai_chat
 from .views_sync import sync_push_view, sync_pull_view
 from .views_payments import create_payment_intent_view, stripe_webhook_view
 from .views_images import ImageUploadView
@@ -99,7 +100,7 @@ urlpatterns = [
     path('terms/', terms_service, name='terms_service'),
     path('api-root/', api_root, name='api_root'),
     path('auth/registro/', registro, name='registro'),
-    # path('auth/login/', login, name='login'), # Comentado para usar dj_rest_auth
+    path('auth/login/', login, name='login'),  # View custom: devuelve {access, refresh, user}
     path('auth/validate-token/', validate_token, name='validate_token'),
     path('auth/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
@@ -125,6 +126,8 @@ urlpatterns = [
     path('api/sync/pull/', sync_pull_view, name='sync_pull'),
 
     path('api/', include(router.urls)),
+    
+    path('api/ai/chat/', ai_chat, name='ai-chat'),
     
     # Auth Endpoints
     path('auth/', include('dj_rest_auth.urls')),

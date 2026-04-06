@@ -16,7 +16,7 @@ import logging
 from .models import (
     Usuario, Producto, Venta, Visita, Anuncio, Feedback, Envio, Ubicacion, Notificacion,
     CategoriaProducto, Boleta, DetalleVenta, EventoTuristico, Actividad, Promocion,
-    Cupon, FactorCarbono, FCMToken
+    Cupon, FactorCarbono, FCMToken, TokenBlacklist
 )
 from .serializers import (
     UsuarioSerializer, ProductoSerializer, ProductoMobileSerializer, VentaSerializer, VisitaSerializer, AnuncioSerializer,
@@ -32,6 +32,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework import filters
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
+from .permissions import IsProductor, IsCliente, IsProductorOwner, IsAdminOrReadOnly
 
 # Configurar logger
 logger = logging.getLogger(__name__)
@@ -56,11 +57,19 @@ def registro(request):
     password = request.data.get('password')
     rol = request.data.get('rol', 'cliente')
 
+    # Seguridad: solo se permiten roles públicos al registrarse
+    ROLES_PUBLICOS = ['cliente', 'productor']
+    if rol not in ROLES_PUBLICOS:
+        rol = 'cliente'
+
     if not username or not email or not password:
         return Response({'error': 'Usuario, correo y contraseña son obligatorios.'}, status=status.HTTP_400_BAD_REQUEST)
 
     if Usuario.objects.filter(username=username).exists():
         return Response({'error': 'El nombre de usuario ya existe.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if Usuario.objects.filter(email=email).exists():
+        return Response({'error': 'El correo electrónico ya está registrado.'}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
         usuario = Usuario.objects.create(username=username, email=email, rol=rol)
@@ -183,81 +192,113 @@ def confirmar_compra(request):
     
     try:
         with transaction.atomic():
-            monto_subtotal = 0
-            huella_total = 0
-            detalles_venta = []
-            
-            # 1. Procesar Carrito y Huella de Carbono
+            from decimal import Decimal
+            from collections import defaultdict
+
+            # 1. Validar productos y agrupar por productor
+            grupos_por_productor = defaultdict(list)  # {productor_id: [DetalleVenta]}
+            monto_subtotal_global = Decimal('0')
+            huella_total = Decimal('0')
+
             for item in carrito:
-                producto = Producto.objects.select_related('factor_carbono').filter(id=item.get('producto_id')).first()
+                # Usar select_for_update para bloquear la fila y evitar condiciones de carrera en el stock
+                producto = Producto.objects.select_for_update().select_related('factor_carbono', 'productor').filter(
+                    id=item.get('producto_id')
+                ).first()
                 cantidad = item.get('cantidad')
-                
+
                 if not producto or not isinstance(cantidad, (int, float)) or cantidad <= 0:
                     return Response({'error': 'Producto o cantidad inválida.'}, status=400)
-                
+
                 if producto.cantidad < cantidad:
                     return Response({'error': f"Stock insuficiente para {producto.nombre}."}, status=400)
-                
+
+                cantidad = Decimal(str(cantidad))
                 subtotal = producto.precio * cantidad
-                monto_subtotal += subtotal
-                
-                # Calcular Huella de Carbono si el producto tiene factor asignado
+                monto_subtotal_global += subtotal
+
                 if producto.factor_carbono:
-                    from decimal import Decimal
-                    huella_total += Decimal(cantidad) * producto.factor_carbono.co2_por_unidad
-                
-                detalles_venta.append(
-                    DetalleVenta(producto=producto, cantidad=cantidad, subtotal=subtotal)
-                )
-            
-            # 2. Manejo de Cupón
-            descuento_valor = 0
+                    huella_total += cantidad * producto.factor_carbono.co2_por_unidad
+
+                detalle = DetalleVenta(producto=producto, cantidad=int(cantidad), subtotal=subtotal)
+                grupos_por_productor[producto.productor.id].append({
+                    'detalle': detalle,
+                    'producto': producto,
+                })
+
+            # 2. Manejo de Cupón global
+            descuento_valor = Decimal('0')
             cupon_obj = None
             if codigo_cupon:
                 cupon_obj = Cupon.objects.filter(codigo=codigo_cupon).first()
                 if cupon_obj and cupon_obj.es_valido():
                     if cupon_obj.tipo == 'porcentaje':
-                        descuento_valor = (monto_subtotal * cupon_obj.valor) / 100
+                        descuento_valor = (monto_subtotal_global * cupon_obj.valor) / 100
                     else:
                         descuento_valor = cupon_obj.valor
-                    
-                    # Incrementar uso del cupón
                     cupon_obj.conteo_uso += 1
                     cupon_obj.save()
                 else:
                     return Response({'error': 'Cupón inválido o expirado.'}, status=400)
 
-            monto_final = monto_subtotal - descuento_valor
-            if monto_final < 0: monto_final = 0
+            monto_final_global = max(monto_subtotal_global - descuento_valor, Decimal('0'))
 
-            # 3. Crear Venta
-            venta = Venta.objects.create(
-                cliente=cliente, 
-                productor=detalles_venta[0].producto.productor,
-                monto_total=monto_final,
+            # 3. Crear el Pedido (Order padre)
+            pedido = Pedido.objects.create(
+                cliente=cliente,
+                monto_total=monto_final_global,
                 cupon_aplicado=cupon_obj,
-                descuento_cupon=descuento_valor,
-                huella_carbono_total=huella_total
+                descuento_total=descuento_valor
             )
-            
-            for detalle in detalles_venta:
-                detalle.venta = venta
-                detalle.save()
-                detalle.producto.cantidad -= detalle.cantidad
-                detalle.producto.save()
-                
+
+            # 4. Crear una Venta por productor asociada al Pedido (Sub-orders)
+            ventas_creadas = []
+            for productor_id, items in grupos_por_productor.items():
+                productor = items[0]['producto'].productor
+
+                # Subtotal de este productor (para distribuir descuento proporcionalmente)
+                subtotal_productor = sum(i['detalle'].subtotal for i in items)
+                if monto_subtotal_global > 0:
+                    proporcion = subtotal_productor / monto_subtotal_global
+                else:
+                    proporcion = Decimal('1')
+                descuento_prop = (descuento_valor * proporcion).quantize(Decimal('0.01'))
+                monto_neto = max(subtotal_productor - descuento_prop, Decimal('0'))
+
+                venta = Venta.objects.create(
+                    pedido=pedido,
+                    cliente=cliente,
+                    productor=productor,
+                    monto_total=monto_neto,
+                    cupon_aplicado=cupon_obj,
+                    descuento_cupon=descuento_prop,
+                    huella_carbono_total=huella_total / len(grupos_por_productor),
+                )
+
+                for item in items:
+                    detalle = item['detalle']
+                    detalle.venta = venta
+                    detalle.save()
+                    item['producto'].cantidad -= detalle.cantidad
+                    item['producto'].save()
+
+                ventas_creadas.append(venta.id)
+
         return Response({
-            'mensaje': 'Compra confirmada', 
-            'venta_id': venta.id, 
-            'subtotal': monto_subtotal,
-            'descuento': descuento_valor,
-            'monto_total': monto_final,
-            'huella_carbono': huella_total
+            'mensaje': 'Compra confirmada',
+            'pedido_id': pedido.id,
+            'ventas_ids': ventas_creadas,
+            'subtotal': float(monto_subtotal_global),
+            'descuento': float(descuento_valor),
+            'monto_total': float(pedido.monto_total),
+            'huella_carbono': float(huella_total),
         }, status=201)
-        
+
     except Exception as e:
         logger.error(f"Error en confirmar_compra: {str(e)}")
         return Response({'error': f'Ocurrió un error inesperado: {str(e)}'}, status=500)
+
+
 
 @swagger_auto_schema(method='get', operation_description="Catálogo público de productos disponibles.")
 @api_view(['GET'])
@@ -358,7 +399,7 @@ def user_info(request):
 
 class ProductoViewSet(viewsets.ModelViewSet):
     serializer_class = ProductoSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsProductorOwner]
     pagination_class = StandardResultsSetPagination
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['nombre', 'categoria__nombre']
@@ -377,11 +418,12 @@ class ProductoViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        queryset = Producto.objects.select_related('categoria', 'productor')
         if user.rol == 'productor':
-            return Producto.objects.filter(productor=user)
+            return queryset.filter(productor=user)
         elif user.rol == 'cliente':
-            return Producto.objects.filter(cantidad__gt=0)
-        return Producto.objects.none()
+            return queryset.filter(cantidad__gt=0)
+        return queryset.none()
 
 class VentaViewSet(viewsets.ModelViewSet):
     serializer_class = VentaSerializer
@@ -392,11 +434,12 @@ class VentaViewSet(viewsets.ModelViewSet):
     ordering = ['-fecha_venta']
     def get_queryset(self):
         user = self.request.user
+        queryset = Venta.objects.select_related('pedido', 'cliente', 'productor').prefetch_related('detalleventa_set__producto')
         if user.rol == 'productor':
-            return Venta.objects.filter(productor=user)
+            return queryset.filter(productor=user)
         elif user.rol == 'cliente':
-            return Venta.objects.filter(cliente=user)
-        return Venta.objects.none()
+            return queryset.filter(cliente=user)
+        return queryset.none()
 
 class VisitaViewSet(viewsets.ModelViewSet):
     serializer_class = VisitaSerializer
@@ -426,9 +469,11 @@ class FeedbackViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
     def get_queryset(self):
         user = self.request.user
-        if user.rol == 'admin':
+        if user.rol in ('admin', 'superuser'):
             return Feedback.objects.all()
-        return Feedback.objects.filter(usuario=user)
+        # Feedback usa 'cliente' y 'productor', no 'usuario'
+        from django.db.models import Q
+        return Feedback.objects.filter(Q(cliente=user) | Q(productor=user))
 
 class EnvioViewSet(viewsets.ModelViewSet):
     serializer_class = EnvioSerializer
@@ -460,7 +505,7 @@ class NotificacionViewSet(viewsets.ModelViewSet):
 class CategoriaProductoViewSet(viewsets.ModelViewSet):
     queryset = CategoriaProducto.objects.all()
     serializer_class = CategoriaProductoSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsProductorOwner]
 
 class BoletaViewSet(viewsets.ModelViewSet):
     serializer_class = BoletaSerializer

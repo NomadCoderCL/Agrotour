@@ -25,6 +25,9 @@ django-celery-beat
 
 # Push Notifications
 firebase-admin
+# AI & Environment
+openai
+python-dotenv
 stripe
 
 # Performance & Security

@@ -7,6 +7,7 @@ class Usuario(AbstractUser):
         ('cliente', 'Cliente'),
         ('productor', 'Productor'),
         ('admin', 'Administrador'),
+        ('superuser', 'Super Administrador'),
     )
     rol = models.CharField(max_length=10, choices=ROLES, default='cliente', db_index=True)
     direccion = models.CharField(max_length=255, blank=True, null=True)
@@ -21,7 +22,7 @@ class Usuario(AbstractUser):
 
 # Modelo Categoría de Producto
 class CategoriaProducto(models.Model):
-    nombre = models.CharField(max_length=100, unique=True)
+    nombre = models.CharField(max_length=100, unique=True, db_index=True)
     descripcion = models.TextField(blank=True, null=True)
     productor = models.ForeignKey(
         Usuario,
@@ -37,9 +38,9 @@ class Producto(models.Model):
         ('unidad', 'Por Unidad'),
         ('kilo', 'Por Peso'),
     ]
-    nombre = models.CharField(max_length=100)
+    nombre = models.CharField(max_length=100, db_index=True)
     descripcion = models.TextField()
-    precio = models.DecimalField(max_digits=10, decimal_places=2)
+    precio = models.DecimalField(max_digits=10, decimal_places=2, db_index=True)
     cantidad = models.PositiveIntegerField()
     categoria = models.ForeignKey(CategoriaProducto, on_delete=models.SET_NULL, null=True, blank=True)
     productor = models.ForeignKey(Usuario, on_delete=models.CASCADE, limit_choices_to={'rol': 'productor'})
@@ -55,8 +56,37 @@ class Producto(models.Model):
         return self.cantidad
 
 
-# Modelo Venta
+# Modelo Pedido (Order padre - Unifica pagos de múltiples productores)
+class Pedido(models.Model):
+    cliente = models.ForeignKey(
+        Usuario,
+        on_delete=models.CASCADE,
+        related_name='pedidos_cliente',
+        limit_choices_to={'rol': 'cliente'}
+    )
+    fecha_creacion = models.DateTimeField(auto_now_add=True, db_index=True)
+    monto_total = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
+    
+    ESTADO_PAGO_CHOICES = [
+        ('pendiente', 'Pendiente'),
+        ('pagado', 'Pagado'),
+        ('fallido', 'Fallido'),
+        ('reembolsado', 'Reembolsado'),
+    ]
+    estado_pago = models.CharField(max_length=20, choices=ESTADO_PAGO_CHOICES, default='pendiente', db_index=True)
+    stripe_payment_intent_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    
+    # Cupones a nivel de pedido
+    cupon_aplicado = models.ForeignKey('Cupon', on_delete=models.SET_NULL, null=True, blank=True)
+    descuento_total = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
+
+    def __str__(self):
+        return f"Pedido {self.id} - {self.cliente.username} - {self.estado_pago}"
+
+
+# Modelo Venta (Sub-order por Productor)
 class Venta(models.Model):
+    pedido = models.ForeignKey(Pedido, on_delete=models.CASCADE, related_name='ventas', null=True, blank=True)
     cliente = models.ForeignKey(
         Usuario,
         on_delete=models.CASCADE,
@@ -72,7 +102,7 @@ class Venta(models.Model):
     fecha_venta = models.DateTimeField(auto_now_add=True, db_index=True)
     monto_total = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     
-    # Stripe & Pago
+    # ESTADO PAGADO (sincronizado con el Pedido padre)
     ESTADO_PAGO_CHOICES = [
         ('pendiente', 'Pendiente'),
         ('pagado', 'Pagado'),
@@ -80,17 +110,18 @@ class Venta(models.Model):
         ('reembolsado', 'Reembolsado'),
     ]
     estado_pago = models.CharField(max_length=20, choices=ESTADO_PAGO_CHOICES, default='pendiente', db_index=True)
-    stripe_payment_intent_id = models.CharField(max_length=255, blank=True, null=True, db_index=True)
+    
+    # Comisiones y Liquidaciones
     monto_comision = models.DecimalField(max_digits=10, decimal_places=2, default=0.00, help_text="15% plataforma")
     monto_neto_productor = models.DecimalField(max_digits=10, decimal_places=2, default=0.00, help_text="85% productor")
 
-    # Nuevos campos para Fase 1
+    # Mantenemos para compatibilidad o si se requiere nivel Venta, pero idealmente vienen del Padre
     cupon_aplicado = models.ForeignKey('Cupon', on_delete=models.SET_NULL, null=True, blank=True)
     descuento_cupon = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     huella_carbono_total = models.DecimalField(max_digits=10, decimal_places=5, default=0.00000, help_text="Total kg CO2")
 
     def __str__(self):
-        return f"Venta {self.id} - {self.cliente.username} a {self.productor.username}"
+        return f"Venta {self.id} (Prod. {self.productor.username}) - Pedido {self.pedido_id if self.pedido_id else 'N/A'}"
 
 # Modelo Detalle de Venta
 class DetalleVenta(models.Model):
@@ -293,3 +324,60 @@ class TokenBlacklist(models.Model):
     def __str__(self):
         return f"Blacklist {self.token[:20]}..."
 
+# -------------------------------------------------------------------
+# SISTEMA DE SUSCRIPCIONES Y FEATURE GATING
+# -------------------------------------------------------------------
+
+class Plan(models.Model):
+    TIERS = [
+        ('basico', 'Básico'),
+        ('pro', 'Pro'),
+        ('ultimate', 'Ultimate')
+    ]
+    ROLES = [
+        ('cliente', 'Cliente'),
+        ('productor', 'Productor')
+    ]
+    tier = models.CharField(max_length=20, choices=TIERS, db_index=True)
+    rol = models.CharField(max_length=20, choices=ROLES, db_index=True)
+    nombre = models.CharField(max_length=100)
+    descripcion = models.TextField(blank=True, null=True)
+    precio_mensual = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
+    stripe_price_id = models.CharField(max_length=255, blank=True, null=True, help_text="ID del Price en Stripe Billing")
+    features = models.JSONField(default=dict, help_text="Flags y límites JSON (ej: {'max_productos': 10, 'estadisticas_avanzadas': false})")
+
+    class Meta:
+        unique_together = ('tier', 'rol')
+
+    def __str__(self):
+        return f"{self.nombre} ({self.get_rol_display()})"
+
+
+class Suscripcion(models.Model):
+    ESTADOS = [
+        ('activa', 'Activa'),
+        ('cancelada', 'Cancelada'),
+        ('expirada', 'Expirada'),
+        ('pendiente', 'Pendiente de Pago')
+    ]
+    usuario = models.OneToOneField(Usuario, on_delete=models.CASCADE, related_name='suscripcion')
+    plan = models.ForeignKey(Plan, on_delete=models.PROTECT)
+    estado = models.CharField(max_length=20, choices=ESTADOS, default='activa')
+    fecha_inicio = models.DateTimeField(auto_now_add=True)
+    fecha_renovacion = models.DateTimeField(null=True, blank=True)
+    stripe_subscription_id = models.CharField(max_length=255, blank=True, null=True)
+
+    def __str__(self):
+        return f"Suscripción de {self.usuario.username} - {self.plan.nombre}"
+
+
+class IntegracionTercero(models.Model):
+    productor = models.ForeignKey(Usuario, on_delete=models.CASCADE, related_name='integraciones', limit_choices_to={'rol': 'productor'})
+    nombre_app = models.CharField(max_length=150)
+    api_key = models.CharField(max_length=64, unique=True, db_index=True, help_text="Token generado para autenticar peticiones de esta app")
+    permisos = models.JSONField(default=list, help_text="Lista de permisos: ['read_ventas', 'write_productos', etc.]")
+    activa = models.BooleanField(default=True)
+    fecha_creacion = models.DateTimeField(auto_now_add=True)
+    
+    def __str__(self):
+        return f"Integración: {self.nombre_app} ({self.productor.username})"

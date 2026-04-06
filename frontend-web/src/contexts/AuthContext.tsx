@@ -33,18 +33,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Check if user is already logged in on mount
   useEffect(() => {
-    const restoreSession = async () => {
+    const restoreSession = () => {
       try {
-        const token = localStorage.getItem('access_token');
-        if (token) {
-          // TODO: Implementar endpoint para obtener usuario actual
-          // const userData = await apiClient.getMe();
-          // setUser(userData);
-          logger.info('Session restored from token');
+        // api.ts guarda en 'auth_tokens' como JSON {access, refresh}
+        const stored = localStorage.getItem('auth_tokens');
+        if (stored) {
+          const tokens = JSON.parse(stored);
+          if (tokens?.access) {
+            // Decodificar el JWT para obtener info del usuario
+            const payload = JSON.parse(atob(tokens.access.split('.')[1]));
+            setUser({
+              id: payload.user_id,
+              username: payload.username || '',
+              email: payload.email || '',
+              rol: payload.rol || 'cliente',
+            });
+            logger.info('Session restored from auth_tokens');
+          }
         }
       } catch (err) {
         logger.warn('Failed to restore session', err);
-        localStorage.removeItem('access_token');
+        localStorage.removeItem('auth_tokens');
       } finally {
         setIsLoading(false);
       }
@@ -57,10 +66,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       setIsLoading(true);
       const resp = await apiClient.login(username, password);
+      // api.ts ya guarda los tokens en auth_tokens via saveTokens()
       if (resp && resp.access) {
-        localStorage.setItem('access_token', resp.access);
         if (resp.user) {
           setUser(resp.user);
+        } else {
+          // Fallback: decodificar JWT si no viene el objeto user
+          try {
+            const payload = JSON.parse(atob(resp.access.split('.')[1]));
+            setUser({
+              id: payload.user_id,
+              username: payload.username || username,
+              email: payload.email || '',
+              rol: payload.rol || 'cliente',
+            });
+          } catch {
+            logger.warn('Could not decode JWT payload');
+          }
         }
         logger.info('Login successful');
       }
@@ -75,8 +97,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = async () => {
     try {
       setIsLoading(true);
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('refresh_token');
+      await apiClient.logout(); // limpia auth_tokens en api.ts
       setUser(null);
       logger.info('Logout successful');
     } catch (err) {

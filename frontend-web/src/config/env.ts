@@ -34,6 +34,9 @@ export const config = {
 
   // Debug
   debugMode: isDevelopment || env.VITE_DEBUG_MODE === 'true',
+
+  // Logger
+  LOG_LEVEL: env.VITE_LOG_LEVEL || (isDevelopment ? 'DEBUG' : 'INFO'),
 };
 
 // Logging solo en desarrollo o si debug está habilitado

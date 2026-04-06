@@ -28,7 +28,9 @@ const LEVEL_COLORS: Record<LogLevel, string> = {
 
 class Logger {
   private static minLevel: LogLevel = (() => {
-    const level = CONFIG.LOG_LEVEL.toUpperCase() as LogLevel;
+    // CONFIG.LOG_LEVEL puede no existir, usar fallback seguro
+    const rawLevel = (CONFIG as any)?.LOG_LEVEL ?? 'INFO';
+    const level = rawLevel.toUpperCase() as LogLevel;
     return (LOG_LEVELS[level] !== undefined ? level : LogLevel.INFO) as LogLevel;
   })();
 

@@ -14,7 +14,9 @@ from .models import (
     Notificacion,
     Promocion,
     EventoTuristico,
+    EventoTuristico,
     Actividad,
+    Pedido,  # <--- Añadido
 )
 
 # Serializador para Usuario
@@ -30,6 +32,14 @@ class UsuarioSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         password = validated_data.pop('password', None)
         instance = super().create(validated_data)
+        if password:
+            instance.set_password(password)
+            instance.save()
+        return instance
+
+    def update(self, instance, validated_data):
+        password = validated_data.pop('password', None)
+        instance = super().update(instance, validated_data)
         if password:
             instance.set_password(password)
             instance.save()
@@ -85,11 +95,33 @@ class BoletaSerializer(serializers.ModelSerializer):
 class VentaSerializer(serializers.ModelSerializer):
     detalles = DetalleVentaSerializer(many=True, read_only=True)
     boleta = BoletaSerializer(read_only=True)
-    monto_total = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True)
+    monto_total = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True, read_only=True)
+    monto_comision = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True, read_only=True)
+    monto_neto_productor = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True, read_only=True)
+    estado_pago = serializers.CharField(read_only=True)
 
     class Meta:
         model = Venta
-        fields = ['id', 'cliente', 'productor', 'fecha_venta', 'monto_total', 'boleta', 'detalles']
+        fields = [
+            'id', 'pedido', 'cliente', 'productor', 'fecha_venta', 'monto_total',
+            'estado_pago', 'monto_comision', 'monto_neto_productor',
+            'cupon_aplicado', 'descuento_cupon', 'huella_carbono_total',
+            'boleta', 'detalles',
+        ]
+
+# Serializador para Pedido (Order padre)
+class PedidoSerializer(serializers.ModelSerializer):
+    ventas = VentaSerializer(many=True, read_only=True)
+    monto_total = serializers.DecimalField(max_digits=10, decimal_places=2, coerce_to_string=True, read_only=True)
+    estado_pago = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Pedido
+        fields = [
+            'id', 'cliente', 'fecha_creacion', 'monto_total', 
+            'estado_pago', 'stripe_payment_intent_id',
+            'cupon_aplicado', 'descuento_total', 'ventas'
+        ]
 
 # Serializador para Visita
 class VisitaSerializer(serializers.ModelSerializer):
